@@ -41,7 +41,7 @@
 #define BTN_DEBOUNCE_MS       30UL    // Button contact debounce threshold
 #define BTN_SHORT_PRESS_MS    500UL   // Short click (< 500ms)
 #define BTN_LONG_PRESS_MS     2500UL  // Long press (2.5s) to enter/exit Portal mode
-#define BTN_DEEP_SLEEP_MS     5000UL  // Extra-long press (> 5.0s) to enter Deep Sleep
+#define BTN_DEEP_SLEEP_MS     7000UL  // Extra-long press (> 5.0s) to enter Deep Sleep
 
 #define CHARGE_VBUS_THRESHOLD_MV 3800 // Threshold to detect 5V USB connection via divider
 

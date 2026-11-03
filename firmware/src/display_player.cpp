@@ -313,13 +313,17 @@ static void render_qr_canvas(const char *payload, const char *title, const char 
     s_tft.setTextColor(TFT_CYAN, TFT_BLACK);
     s_tft.drawString(title, 120, 16, 2);
 
-    // Нижняя подпись
+    // Нижняя подпись (Имя сети / IP)
     s_tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    s_tft.drawString(subtitle, 120, 192, 2);
+    s_tft.drawString(subtitle, 120, 186, 2);
 
-    // Подсказка переключения
+    // Подсказка клика (смена QR)
     s_tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-    s_tft.drawString(hint, 120, 214, 1);
+    s_tft.drawString(hint, 120, 204, 1);
+
+    // Подсказка выхода (удержание > 3 сек)
+    s_tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+    s_tft.drawString("HOLD >3s : EXIT WIFI", 120, 216, 1);
 }
 
 void display_show_qr(QrViewMode mode) {
@@ -378,6 +382,6 @@ void display_show_system_info(void) {
     s_tft.setTextColor(TFT_WHITE, TFT_BLACK);
     s_tft.drawString("1x CLICK : NEXT SLOT", 120, 145, 1);
     s_tft.drawString("2x CLICK : BRIGHTNESS", 120, 160, 1);
-    s_tft.drawString("HOLD 3s  : WI-FI PORTAL", 120, 175, 1);
-    s_tft.drawString("HOLD 5s  : POWER OFF", 120, 190, 1);
+    s_tft.drawString("HOLD 3-7s: WI-FI PORTAL", 120, 175, 1);
+    s_tft.drawString("HOLD >7s : POWER OFF", 120, 190, 1);
 }
