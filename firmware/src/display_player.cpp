@@ -385,3 +385,48 @@ void display_show_system_info(void) {
     s_tft.drawString("HOLD 3-7s: WI-FI PORTAL", 120, 175, 1);
     s_tft.drawString("HOLD >7s : POWER OFF", 120, 190, 1);
 }
+// ============================================================================
+// RADIAL HOLD HUD (ИНДИКАТОР УДЕРЖАНИЯ КНОПКИ ПО КРАЮ БЕЗЕЛЯ)
+// ============================================================================
+void display_draw_hold_progress(uint32_t hold_ms) {
+    static uint32_t s_last_draw_ms = 0;
+    uint32_t now = millis();
+    // Ограничиваем частоту отрисовки дуги (40 FPS), чтобы не забивать SPI
+    if (now - s_last_draw_ms < 25) return;
+    s_last_draw_ms = now;
+
+    if (hold_ms < BTN_SHORT_PRESS_MS) return;
+
+    uint16_t color;
+    uint16_t deg = 0;
+
+    if (hold_ms < BTN_LONG_PRESS_MS) {
+        // Фаза 1: 0.5с .. 3.0с — Зарядка Wi-Fi (Бирюзовый)
+        float progress = (float)(hold_ms - BTN_SHORT_PRESS_MS) / (float)(BTN_LONG_PRESS_MS - BTN_SHORT_PRESS_MS);
+        if (progress > 1.0f) progress = 1.0f;
+        deg = (uint16_t)(progress * 359);
+        color = TFT_CYAN;
+    } else {
+        // Фаза 2: 3.0с .. 7.0с — Зарядка сна (Красный поверх бирюзового)
+        float progress = (float)(hold_ms - BTN_LONG_PRESS_MS) / (float)(BTN_DEEP_SLEEP_MS - BTN_LONG_PRESS_MS);
+        if (progress > 1.0f) progress = 1.0f;
+        deg = (uint16_t)(progress * 359);
+        color = TFT_RED;
+    }
+
+    // 180 градусов в TFT_eSPI — это верхняя точка (12 часов)
+    uint16_t start_angle = 180;
+    uint16_t end_angle = (180 + deg) % 360;
+
+    if (deg > 0) {
+        // Рисуем дугу толщиной 3 пикселя на самом краю экрана (R=117..119)
+        s_tft.drawArc(120, 120, 119, 117, start_angle, end_angle, color, TFT_BLACK, false);
+    }
+
+    // Если круг почти замкнулся — гарантированно смыкаем кольцо
+    if (deg >= 358) {
+        s_tft.drawCircle(120, 120, 119, color);
+        s_tft.drawCircle(120, 120, 118, color);
+        s_tft.drawCircle(120, 120, 117, color);
+    }
+}

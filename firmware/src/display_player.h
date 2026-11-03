@@ -27,3 +27,5 @@ void display_show_placeholder(uint8_t slot);
 void display_show_qr(QrViewMode mode);
 
 void display_show_system_info(void);
+
+void display_draw_hold_progress(uint32_t hold_ms);

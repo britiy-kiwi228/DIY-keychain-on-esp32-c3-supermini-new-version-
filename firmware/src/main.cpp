@@ -121,6 +121,13 @@ static void button_update(void) {
     } 
     else if (raw_pressed && s_btn_is_pressed) {
         uint32_t duration = now - s_btn_press_ms;
+
+        // Показываем круговой индикатор, если кнопка зажата дольше обычного клика
+        if (duration >= BTN_SHORT_PRESS_MS && !s_btn_ignore_rel) {
+            display_draw_hold_progress(duration);
+        }
+
+        // Если удерживаем дольше 7 секунд — уходим в сон
         if (duration >= BTN_DEEP_SLEEP_MS && !s_btn_ignore_rel) {
             s_btn_ignore_rel = true;
             s_pending_clicks = 0;
@@ -133,8 +140,8 @@ static void button_update(void) {
 
         if (s_btn_ignore_rel) return;
 
-        // Короткий клик
-        if (duration >= BTN_DEBOUNCE_MS && duration < BTN_LONG_PRESS_MS) {
+        // 1. Короткий клик (< 500 мс)
+        if (duration >= BTN_DEBOUNCE_MS && duration < BTN_SHORT_PRESS_MS) {
             if (s_state == STATE_PLAYBACK) {
                 s_pending_clicks++;
                 s_last_release_ms = now;
@@ -143,7 +150,15 @@ static void button_update(void) {
                 display_show_qr(s_qr_mode);
             }
         } 
-        // Долгое нажатие (3 сек)
+        // 2. Отмена удержания (0.5с .. 3.0с) — стираем индикатор, восстанавливая экран
+        else if (duration >= BTN_SHORT_PRESS_MS && duration < BTN_LONG_PRESS_MS) {
+            if (s_state == STATE_PLAYBACK) {
+                display_open_slot(s_active_slot);
+            } else if (s_state == STATE_PORTAL) {
+                display_show_qr(s_qr_mode);
+            }
+        }
+        // 3. Удержание 3.0с .. 7.0с — переключение Wi-Fi портала
         else if (duration >= BTN_LONG_PRESS_MS && duration < BTN_DEEP_SLEEP_MS) {
             s_pending_clicks = 0;
             if (s_state == STATE_PLAYBACK) set_state_portal();
@@ -154,12 +169,10 @@ static void button_update(void) {
     // Обработка одиночного и двойного клика в режиме воспроизведения
     if (s_pending_clicks > 0 && (now - s_last_release_ms > 300)) {
         if (s_pending_clicks == 1) {
-            // Одиночный клик: переключаем слот (1 -> 2 -> 3 -> 4)
             s_active_slot = (s_active_slot % TOTAL_SLOTS) + 1;
             Serial.printf("[BUTTON] Switch slot -> %u\n", s_active_slot);
             display_open_slot(s_active_slot);
         } else if (s_pending_clicks >= 2) {
-            // Двойной клик: меняем яркость!
             cycle_brightness();
         }
         s_pending_clicks = 0;
@@ -229,7 +242,9 @@ void loop() {
     // --- 3. DETERMINISTIC FSM EXECUTION ---
     switch (s_state) {
         case STATE_PLAYBACK: {
-            display_update_playback();
+            if (!s_btn_is_pressed || (now - s_btn_press_ms < BTN_SHORT_PRESS_MS)) {
+                display_update_playback();
+            }
             break;
         }
 
