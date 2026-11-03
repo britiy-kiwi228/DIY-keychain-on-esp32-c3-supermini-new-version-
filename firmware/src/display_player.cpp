@@ -23,6 +23,9 @@ static uint32_t s_next_frame_ms = 0;
 static uint8_t  s_current_slot = 1;
 static uint8_t s_current_brightness_duty = BACKLIGHT_DUTY_PLAYBACK;
 
+static bool     s_osd_active = false;
+static uint32_t s_osd_expire_ms = 0;
+
 // ============================================================================
 // ANIMATEDGIF LITTLEFS FILE CALLBACKS
 // ============================================================================
@@ -348,6 +351,9 @@ void display_show_qr(QrViewMode mode) {
         render_qr_canvas(urlPayload, "2. OPEN BROWSER", AP_IP_STR, "CLICK: WI-FI QR");
     }
 }
+// Мягкий неоновый пастельно-розовый цвет в формате RGB565
+#define COLOR_PINK  0xFB56 
+
 void display_show_system_info(void) {
     s_tft.fillScreen(TFT_BLACK);
     s_tft.drawCircle(120, 120, 115, TFT_DARKGREY);
@@ -355,35 +361,45 @@ void display_show_system_info(void) {
 
     s_tft.setTextDatum(TC_DATUM);
     s_tft.setTextColor(TFT_CYAN, TFT_BLACK);
-    s_tft.drawString("SYSTEM INFO", 120, 18, 2);
+    s_tft.drawString("SYSTEM INFO", 120, 14, 2);
 
-    // 1. Процент заряда
+    // 1. Процент заряда аккумулятора
     uint16_t mv = battery_get_mv();
     uint8_t  pct = battery_get_percentage();
     char buf[32];
     snprintf(buf, sizeof(buf), "%d%%", pct);
     s_tft.setTextColor(TFT_GREEN, TFT_BLACK);
-    s_tft.drawString(buf, 120, 42, 4);
+    s_tft.drawString(buf, 120, 36, 4);
 
     snprintf(buf, sizeof(buf), "VOLTAGE: %d.%02dV", mv / 1000, (mv % 1000) / 10);
     s_tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    s_tft.drawString(buf, 120, 75, 2);
+    s_tft.drawString(buf, 120, 68, 2);
 
-    // 2. Текущая яркость экрана (ВЫВОДИМ СЮДА)
+    // 2. Текущая яркость экрана
     uint8_t bright_pct = (s_current_brightness_duty * 100) / 255;
     snprintf(buf, sizeof(buf), "BRIGHTNESS: %d%%", bright_pct);
     s_tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-    s_tft.drawString(buf, 120, 98, 2);
+    s_tft.drawString(buf, 120, 88, 2);
 
-    // 3. Подсказка по управлению кнопкой
+    // 3. Подсказки управления
     s_tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-    s_tft.drawString("CONTROLS:", 120, 124, 2);
+    s_tft.drawString("CONTROLS:", 120, 110, 1);
 
     s_tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    s_tft.drawString("1x CLICK : NEXT SLOT", 120, 145, 1);
-    s_tft.drawString("2x CLICK : BRIGHTNESS", 120, 160, 1);
-    s_tft.drawString("HOLD 3-7s: WI-FI PORTAL", 120, 175, 1);
-    s_tft.drawString("HOLD >7s : POWER OFF", 120, 190, 1);
+    s_tft.drawString("1x CLICK : NEXT SLOT", 120, 124, 1);
+    s_tft.drawString("2x CLICK : BRIGHTNESS", 120, 137, 1);
+    s_tft.drawString("HOLD 3-7s: WI-FI PORTAL", 120, 150, 1);
+    s_tft.drawString("HOLD >7s : POWER OFF", 120, 163, 1);
+
+    // 4. Романтическая подпись для девушки
+    s_tft.setTextColor(COLOR_PINK, TFT_BLACK);
+    s_tft.drawString("MADE BY YOUR BOYFRIEND", 120, 184, 1);
+
+    // Векторное аккуратное розовое сердечко (x=120, y=200)
+    const int hx = 120, hy = 200;
+    s_tft.fillCircle(hx - 3, hy - 2, 3, COLOR_PINK);
+    s_tft.fillCircle(hx + 3, hy - 2, 3, COLOR_PINK);
+    s_tft.fillTriangle(hx - 6, hy - 1, hx + 6, hy - 1, hx, hy + 6, COLOR_PINK);
 }
 // ============================================================================
 // RADIAL HOLD HUD (ИНДИКАТОР УДЕРЖАНИЯ КНОПКИ ПО КРАЮ БЕЗЕЛЯ)
@@ -429,4 +445,162 @@ void display_draw_hold_progress(uint32_t hold_ms) {
         s_tft.drawCircle(120, 120, 118, color);
         s_tft.drawCircle(120, 120, 117, color);
     }
+}
+
+// ============================================================================
+// PREMIUM VISUAL FX: CRT COLLAPSE & BRIGHTNESS HUD
+// ============================================================================
+
+// Эффект схлопывания старого кинескопа при смене слота
+void display_transition_out(void) {
+    // 1. Вертикальное сжатие кадра к центральной линии (6 шагов по 8 мс)
+    for (int step = 1; step <= 6; step++) {
+        int h = (120 * step) / 6;
+        s_tft.fillRect(0, 0, 240, h, TFT_BLACK);
+        s_tft.fillRect(0, 240 - h, 240, h, TFT_BLACK);
+        delay(8);
+    }
+
+    // 2. Вспышка центральной горизонтальной нити люминофора
+    s_tft.fillRect(0, 118, 240, 4, TFT_WHITE);
+    delay(20);
+
+    // 3. Горизонтальное стягивание луча от краев к центру круга
+    for (int step = 1; step <= 6; step++) {
+        int w = (120 * step) / 6;
+        s_tft.fillRect(0, 118, w, 4, TFT_BLACK);
+        s_tft.fillRect(240 - w, 118, w, 4, TFT_BLACK);
+        delay(6);
+    }
+
+    // 4. Финальная вспышка центральной точки и полное затухание
+    s_tft.fillRect(118, 118, 4, 4, TFT_BLACK);
+    delay(15);
+}
+
+// ============================================================================
+// BRIGHTNESS SUN OSD HUD (МОНОХРОМНОЕ СОЛНЫШКО В ЦЕНТРЕ ЭКРАНА)
+// ============================================================================
+bool display_is_osd_active(void) {
+    return s_osd_active;
+}
+
+void display_show_brightness_osd(uint8_t level) {
+    s_osd_active = true;
+    s_osd_expire_ms = millis() + 500; // Показываем 500 мс
+
+    const int cx = 120;
+    const int cy = 110;
+
+    // 1. Тёмная графитовая круглая плашка в центре (R=44)
+    s_tft.fillCircle(120, 120, 44, 0x1082); // Тёмно-серый фон
+    s_tft.drawCircle(120, 120, 44, 0x4A69); // Тонкая рамка
+
+    uint16_t color_core, color_rays, color_text;
+    const char* label;
+
+    if (level == 0) {
+        // 40% — Полое контурное солнышко, серые лучи
+        color_core = 0x8410;
+        color_rays = 0x52AA;
+        color_text = 0xCE79;
+        label = "40%";
+        s_tft.drawCircle(cx, cy, 9, color_core);
+        s_tft.drawCircle(cx, cy, 8, color_core);
+    } else if (level == 1) {
+        // 75% — Серебристое залитое солнце
+        color_core = 0xCE79;
+        color_rays = 0xCE79;
+        color_text = TFT_WHITE;
+        label = "75%";
+        s_tft.fillCircle(cx, cy, 9, color_core);
+    } else {
+        // 100% — Яркое белое солнце
+        color_core = TFT_WHITE;
+        color_rays = TFT_WHITE;
+        color_text = TFT_WHITE;
+        label = "100%";
+        s_tft.fillCircle(cx, cy, 9, color_core);
+    }
+
+    // 2. Отрисовка 8 векторных лучей (длина от R=13 до R=20)
+    // Прямые (верх, низ, лево, право)
+    s_tft.drawLine(cx, cy - 13, cx, cy - 20, color_rays);
+    s_tft.drawLine(cx, cy + 13, cx, cy + 20, color_rays);
+    s_tft.drawLine(cx - 13, cy, cx - 20, cy, color_rays);
+    s_tft.drawLine(cx + 13, cy, cx + 20, cy, color_rays);
+    // Диагонали
+    s_tft.drawLine(cx + 9, cy - 9, cx + 14, cy - 14, color_rays);
+    s_tft.drawLine(cx - 9, cy - 9, cx - 14, cy - 14, color_rays);
+    s_tft.drawLine(cx + 9, cy + 9, cx + 14, cy + 14, color_rays);
+    s_tft.drawLine(cx - 9, cy + 9, cx - 14, cy + 14, color_rays);
+
+    // 3. Текстовый процент снизу от солнышка
+    s_tft.setTextDatum(MC_DATUM);
+    s_tft.setTextColor(color_text, 0x1082);
+    s_tft.drawString(label, 120, 140, 2);
+}
+
+// Автоматическое бесследное стирание плашки после истечения таймера
+void display_update_osd(void) {
+    if (!s_osd_active) return;
+
+    if (millis() >= s_osd_expire_ms) {
+        s_osd_active = false;
+        // Если это не гифка (статичная картинка или инфо-экран), перерисовываем чистый экран
+        if (!s_is_gif_open) {
+            if (s_current_slot == 4) {
+                display_show_system_info();
+            } else {
+                display_open_slot(s_current_slot);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// SLEEP FADE-OUT & WAKE CRT EXPAND ANIMATIONS
+// ============================================================================
+
+// Анимация засыпания: надпись SLEEPING... и плавный Fade-out подсветки
+void display_show_sleep_animation(void) {
+    // 1. Рисуем плашку сна в центре
+    s_tft.fillRoundRect(60, 95, 120, 50, 8, 0x1082);
+    s_tft.drawRoundRect(60, 95, 120, 50, 8, TFT_CYAN);
+
+    s_tft.setTextDatum(MC_DATUM);
+    s_tft.setTextColor(TFT_WHITE, 0x1082);
+    s_tft.drawString("SLEEPING...", 120, 120, 2);
+
+    delay(200);
+
+    // 2. Плавное затухание подсветки до 0 (Fade-out)
+    for (int duty = s_current_brightness_duty; duty >= 0; duty -= 6) {
+        ledcWrite(BACKLIGHT_LEDC_CH, (duty < 0 ? 0 : duty));
+        delay(6);
+    }
+
+    display_sleep();
+}
+
+// Анимация пробуждения: вспышка центральной нити и развертывание кадра
+void display_transition_in(void) {
+    s_tft.fillScreen(TFT_BLACK);
+    
+    // Включаем подсветку
+    display_set_backlight(s_current_brightness_duty);
+
+    // Вспышка центральной точки
+    s_tft.fillRect(118, 118, 4, 4, TFT_WHITE);
+    delay(25);
+
+    // Развертывание горизонтальной линии из центра к краям
+    for (int step = 6; step >= 1; step--) {
+        int w = (120 * step) / 6;
+        s_tft.fillRect(0, 118, 240, 4, TFT_WHITE);
+        s_tft.fillRect(0, 118, w, 4, TFT_BLACK);
+        s_tft.fillRect(240 - w, 118, w, 4, TFT_BLACK);
+        delay(8);
+    }
+    delay(15);
 }

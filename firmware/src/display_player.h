@@ -29,3 +29,12 @@ void display_show_qr(QrViewMode mode);
 void display_show_system_info(void);
 
 void display_draw_hold_progress(uint32_t hold_ms);
+
+void display_transition_out(void);
+
+void display_show_brightness_osd(uint8_t level);
+void display_update_osd(void);
+bool display_is_osd_active(void);
+
+void display_show_sleep_animation(void);
+void display_transition_in(void);

@@ -41,10 +41,12 @@ static bool     s_btn_ignore_rel = false;
 
 static void enter_deep_sleep(void) {
     Serial.println(F("[SYSTEM] Entering Low-Power Sleep..."));
-    display_sleep();
+    
+    // 1. Анимация засыпания: надпись SLEEPING... и плавный Fade-out подсветки
+    display_show_sleep_animation();
     web_portal_stop();
 
-    // Ждем, пока пользователь уберет палец с кнопки!
+    // 2. Ждем, пока пользователь уберет палец с кнопки!
     while (digitalRead(PIN_BUTTON) == LOW) {
         delay(20);
     }
@@ -54,12 +56,13 @@ static void enter_deep_sleep(void) {
     esp_sleep_enable_gpio_wakeup();
     esp_light_sleep_start();
 
-    // Проснулись: ждем пока отпустишь кнопку
+    // 3. Проснулись по нажатию кнопки: ждем, пока отпустит
     while (digitalRead(PIN_BUTTON) == LOW) {
         delay(20);
     }
     delay(100);
 
+    // 4. Пробуждаем дисплей и разворачиваем экран CRT-эффектом
     display_wake();
     set_state_playback();
 }
@@ -105,6 +108,9 @@ static void cycle_brightness(void) {
     if (s_brightness_level == 1) duty = 190; // ~75%
     else if (s_brightness_level == 2) duty = 255; // 100%
     display_set_backlight(duty);
+    
+    // Вызываем солнышко в центре экрана
+    display_show_brightness_osd(s_brightness_level);
     Serial.printf("[BRIGHTNESS] Set to level %u (PWM %u)\n", s_brightness_level, duty);
 }
 
@@ -169,6 +175,7 @@ static void button_update(void) {
     // Обработка одиночного и двойного клика в режиме воспроизведения
     if (s_pending_clicks > 0 && (now - s_last_release_ms > 300)) {
         if (s_pending_clicks == 1) {
+            display_transition_out();
             s_active_slot = (s_active_slot % TOTAL_SLOTS) + 1;
             Serial.printf("[BUTTON] Switch slot -> %u\n", s_active_slot);
             display_open_slot(s_active_slot);
@@ -234,7 +241,7 @@ void loop() {
         Serial.printf("[HEARTBEAT] Uptime: %lu sec | State: %d | FreeHeap: %u\n", 
                       now / 1000, (int)s_state, ESP.getFreeHeap());
     }*/
-
+    display_update_osd();
 
     // --- 2. TACTILE BUTTON DEBOUNCER ---
     button_update();
@@ -242,7 +249,7 @@ void loop() {
     // --- 3. DETERMINISTIC FSM EXECUTION ---
     switch (s_state) {
         case STATE_PLAYBACK: {
-            if (!s_btn_is_pressed || (now - s_btn_press_ms < BTN_SHORT_PRESS_MS)) {
+            if ((!s_btn_is_pressed || (now - s_btn_press_ms < BTN_SHORT_PRESS_MS)) && !display_is_osd_active()) {
                 display_update_playback();
             }
             break;
