@@ -8,6 +8,7 @@
 #include <AnimatedGIF.h>
 #include <qrcode.h>
 #include <driver/ledc.h>
+#include <driver/gpio.h>
 #define PIN_LCD_BLK 2
 
 // Internal display & GIF decoder instances
@@ -155,15 +156,32 @@ void display_sleep(void) {
         s_gifFile.close();
     }
 
-    display_set_backlight(BACKLIGHT_DUTY_OFF);
+    // 1. Отключаем таймер ШИМ от пина подсветки
+    ledcDetachPin(PIN_LCD_BLK);
+
+    // 2. Принудительно прижимаем пин к земле (0 Вольт)
+    pinMode(PIN_LCD_BLK, OUTPUT);
+    digitalWrite(PIN_LCD_BLK, LOW);
+
+    // 3. Аппаратно замораживаем пин в нуле на время сна
+    gpio_hold_en((gpio_num_t)PIN_LCD_BLK);
+
+    // 4. Усыпляем матрицу GC9A01
     s_tft.writecommand(0x10); // SLPIN (Sleep In)
     delay(10);
 }
 
 void display_wake(void) {
+    // 1. Снимаем аппаратную заморозку с пина подсветки
+    gpio_hold_dis((gpio_num_t)PIN_LCD_BLK);
+
+    // 2. Будим саму матрицу экрана
     s_tft.writecommand(0x11); // SLPOUT (Sleep Out)
     delay(120);
-    display_set_backlight(BACKLIGHT_DUTY_PLAYBACK);
+
+    // 3. Возвращаем ШИМ на пин и восстанавливаем сохранённую яркость
+    ledcAttachPin(PIN_LCD_BLK, BACKLIGHT_LEDC_CH);
+    display_set_backlight(s_current_brightness_duty);
 }
 
 // ============================================================================
