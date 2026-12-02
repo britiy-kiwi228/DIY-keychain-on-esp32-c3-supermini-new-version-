@@ -9,7 +9,9 @@
 #include <qrcode.h>
 #include <driver/ledc.h>
 #include <driver/gpio.h>
+#include <esp_heap_caps.h>
 #include <math.h>
+#include <string.h>
 
 // Палитра Cyberpunk / Laincore в RGB565
 #define COL_CYBER_CYAN   0x07FF
@@ -26,16 +28,27 @@ static TFT_eSPI    s_tft = TFT_eSPI();
 static AnimatedGIF s_gif;
 static File        s_gifFile;
 
-// Буфер одной строки: 240 пикселей * 2 байта = 480 байт RAM
-static uint16_t s_lineBuffer[240];
+// Полный кадровый буфер в RAM (240 * 240 * 2 = 115200 байт) — позволяет залить кадр за 1 SPI-пакет (~11.5 мс)
+static uint16_t* s_frameBuffer = nullptr;
+// Резервный построчный буфер на случай нехватки RAM
+static uint16_t  s_lineBuffer[240];
 
-static bool     s_is_gif_open = false;
-static uint32_t s_next_frame_ms = 0;
-static uint8_t  s_current_slot = 1;
+static bool     s_is_gif_open             = false;
+static uint8_t  s_gif_error_count         = 0;
+static uint32_t s_next_frame_ms           = 0;
+static uint8_t  s_current_slot            = 1;
 static uint8_t  s_current_brightness_duty = BACKLIGHT_DUTY_PLAYBACK;
 
-static bool     s_osd_active = false;
-static uint32_t s_osd_expire_ms = 0;
+static bool     s_osd_active              = false;
+static uint32_t s_osd_expire_ms           = 0;
+
+static inline void push_full_framebuffer(void) {
+    if (!s_frameBuffer) return;
+    s_tft.startWrite();
+    s_tft.setAddrWindow(0, 0, 240, 240);
+    s_tft.pushColors(s_frameBuffer, 240 * 240, false);
+    s_tft.endWrite();
+}
 
 static uint16_t blend_rgb565(uint16_t c1, uint16_t c2, uint8_t t) {
     uint8_t r1 = (c1 >> 11) & 0x1F, g1 = (c1 >> 5) & 0x3F, b1 = c1 & 0x1F;
@@ -46,6 +59,12 @@ static uint16_t blend_rgb565(uint16_t c1, uint16_t c2, uint8_t t) {
     uint8_t b = b1 + (((int)b2 - (int)b1) * t) / 255;
 
     return (r << 11) | (g << 5) | b;
+}
+
+static void draw_mini_heart(int cx, int cy, int r, uint16_t col) {
+    s_tft.fillCircle(cx - r, cy - (r / 2), r, col);
+    s_tft.fillCircle(cx + r, cy - (r / 2), r, col);
+    s_tft.fillTriangle(cx - r * 2, cy - (r / 3), cx + r * 2, cy - (r / 3), cx, cy + r * 2, col);
 }
 
 // ============================================================================
@@ -84,14 +103,16 @@ static int32_t GIF_seek(GIFFILE *pFile, int32_t iPosition) {
 static void GIF_draw(GIFDRAW *pDraw) {
     if (!pDraw || !pDraw->pPixels || !pDraw->pPalette) return;
 
-    uint8_t *s = pDraw->pPixels;
+    uint8_t *s    = pDraw->pPixels;
     uint16_t *pal = pDraw->pPalette;
-    int width = pDraw->iWidth;
-    int y = pDraw->iY + pDraw->y;
-    int x = pDraw->iX;
+    int width     = pDraw->iWidth;
+    int y         = pDraw->iY + pDraw->y;
+    int x         = pDraw->iX;
 
-    if (pDraw->iWidth < 240) x += (240 - pDraw->iWidth) / 2;
-    if (pDraw->iHeight < 240) y += (240 - pDraw->iHeight) / 2;
+    int canvasW = s_gif.getCanvasWidth();
+    int canvasH = s_gif.getCanvasHeight();
+    if (canvasW > 0 && canvasW < 240) x += (240 - canvasW) / 2;
+    if (canvasH > 0 && canvasH < 240) y += (240 - canvasH) / 2;
 
     if (y < 0 || y >= 240) return;
     if (x < 0) {
@@ -102,22 +123,52 @@ static void GIF_draw(GIFDRAW *pDraw) {
     if (x + width > 240) width = 240 - x;
     if (width <= 0) return;
 
-    if (pDraw->ucHasTransparency) {
-        uint8_t ucTransparent = pDraw->ucTransparent;
-        for (int i = 0; i < width; i++) {
-            uint8_t c = *s++;
-            s_lineBuffer[i] = (c != ucTransparent) ? pal[c] : 0x0000;
+    // Основной режим: собираем кадр целиком в RAM без обращения к SPI
+    if (s_frameBuffer) {
+        uint16_t *dst = &s_frameBuffer[y * 240 + x];
+        if (!pDraw->ucHasTransparency) {
+            for (int i = 0; i < width; i++) {
+                dst[i] = pal[s[i]];
+            }
+        } else {
+            uint8_t ucTransparent = pDraw->ucTransparent;
+            for (int i = 0; i < width; i++) {
+                uint8_t c = s[i];
+                if (c != ucTransparent) {
+                    dst[i] = pal[c];
+                }
+            }
         }
-    } else {
-        for (int i = 0; i < width; i++) {
-            s_lineBuffer[i] = pal[*s++];
-        }
+        return;
     }
 
-    s_tft.startWrite();
-    s_tft.setAddrWindow(x, y, width, 1);
-    s_tft.pushColors(s_lineBuffer, width, false);
-    s_tft.endWrite();
+    // Резервный режим (если буфер 112.5 КБ не выделился)
+    if (!pDraw->ucHasTransparency) {
+        for (int i = 0; i < width; i++) {
+            s_lineBuffer[i] = pal[s[i]];
+        }
+        s_tft.startWrite();
+        s_tft.setAddrWindow(x, y, width, 1);
+        s_tft.pushColors(s_lineBuffer, width, false);
+        s_tft.endWrite();
+    } else {
+        uint8_t ucTransparent = pDraw->ucTransparent;
+        int i = 0;
+        s_tft.startWrite();
+        while (i < width) {
+            while (i < width && s[i] == ucTransparent) i++;
+            int runStart = i;
+            int runLen   = 0;
+            while (i < width && s[i] != ucTransparent) {
+                s_lineBuffer[runLen++] = pal[s[i++]];
+            }
+            if (runLen > 0) {
+                s_tft.setAddrWindow(x + runStart, y, runLen, 1);
+                s_tft.pushColors(s_lineBuffer, runLen, false);
+            }
+        }
+        s_tft.endWrite();
+    }
 }
 
 // ============================================================================
@@ -134,6 +185,19 @@ void display_set_temp_backlight(uint8_t duty) {
 }
 
 void display_init(void) {
+    gpio_deep_sleep_hold_dis();
+    gpio_hold_dis((gpio_num_t)TFT_BLK);
+
+    if (!s_frameBuffer) {
+        s_frameBuffer = (uint16_t*)heap_caps_malloc(240 * 240 * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+        if (!s_frameBuffer) {
+            s_frameBuffer = (uint16_t*)malloc(240 * 240 * sizeof(uint16_t));
+        }
+        Serial.printf("[DISPLAY] Framebuffer %s (free heap: %u B)\n",
+                      s_frameBuffer ? "allocated (112.5 KB)" : "fallback to line mode",
+                      (unsigned int)ESP.getFreeHeap());
+    }
+
     s_tft.init();
     s_tft.setRotation(0);
     s_tft.fillScreen(TFT_BLACK);
@@ -143,7 +207,6 @@ void display_init(void) {
     display_set_backlight(BACKLIGHT_DUTY_PLAYBACK);
 
     s_gif.begin(BIG_ENDIAN_PIXELS);
-    display_wake();
 }
 
 void display_sleep(void) {
@@ -153,19 +216,26 @@ void display_sleep(void) {
     }
     if (s_gifFile) s_gifFile.close();
 
+    s_tft.fillScreen(TFT_BLACK);
+    s_tft.writecommand(0x28); // DISPOFF
+    s_tft.writecommand(0x10); // SLPIN
+    delay(10);
+
     ledcDetachPin(TFT_BLK);
     pinMode(TFT_BLK, OUTPUT);
     digitalWrite(TFT_BLK, LOW);
     gpio_hold_en((gpio_num_t)TFT_BLK);
-
-    s_tft.writecommand(0x10); // SLPIN
-    delay(10);
+    gpio_deep_sleep_hold_en();
 }
 
 void display_wake(void) {
+    gpio_deep_sleep_hold_dis();
     gpio_hold_dis((gpio_num_t)TFT_BLK);
+
     s_tft.writecommand(0x11); // SLPOUT
     delay(120);
+    s_tft.fillScreen(TFT_BLACK);
+    s_tft.writecommand(0x29); // DISPON
 
     ledcAttachPin(TFT_BLK, BACKLIGHT_LEDC_CH);
     display_set_backlight(s_current_brightness_duty);
@@ -175,26 +245,30 @@ void display_wake(void) {
 // GIF PLAYBACK FUNCTIONS
 // ============================================================================
 
-void display_show_placeholder(uint8_t slot) {
+static void show_slot_message(uint8_t slot, const char* title, uint16_t titleColor) {
     s_tft.fillScreen(TFT_BLACK);
     s_tft.drawCircle(120, 120, 110, TFT_DARKGREY);
     s_tft.drawCircle(120, 120, 112, TFT_NAVY);
 
     s_tft.setTextDatum(MC_DATUM);
-    s_tft.setTextColor(TFT_CYAN, TFT_BLACK);
-
-    char buf[32];
-    snprintf(buf, sizeof(buf), "SLOT 0%d EMPTY", slot);
-    s_tft.drawString(buf, 120, 95, 4);
+    s_tft.setTextColor(titleColor, TFT_BLACK);
+    s_tft.drawString(title, 120, 95, 4);
 
     s_tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    s_tft.drawString("HOLD 3s -> WIFI", 120, 130, 2);
+    s_tft.drawString("HOLD 2.5s -> WIFI", 120, 130, 2);
 
-    uint16_t mv = battery_get_mv();
+    uint16_t mv  = battery_get_mv();
     uint8_t  pct = battery_get_percentage();
-    snprintf(buf, sizeof(buf), "BAT: %d.%02dV (%d%%)", mv / 1000, (mv % 1000) / 10, pct);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "BAT: %u.%02uV (%u%%)", mv / 1000, (mv % 1000) / 10, pct);
     s_tft.setTextColor(TFT_GREEN, TFT_BLACK);
     s_tft.drawString(buf, 120, 165, 2);
+}
+
+void display_show_placeholder(uint8_t slot) {
+    char buf[24];
+    snprintf(buf, sizeof(buf), "SLOT 0%u EMPTY", slot);
+    show_slot_message(slot, buf, TFT_CYAN);
 }
 
 void display_open_slot(uint8_t slot) {
@@ -204,38 +278,49 @@ void display_open_slot(uint8_t slot) {
     }
     if (s_gifFile) s_gifFile.close();
 
-    s_current_slot = slot;
-    if (slot == 4) {
+    s_gif_error_count = 0;
+    s_current_slot    = slot;
+
+    if (slot == SLOT_SYSINFO) {
         display_show_system_info();
         return;
     }
 
     char pathGif[16];
     char pathBin[16];
-    snprintf(pathGif, sizeof(pathGif), "/slot%d.gif", slot);
-    snprintf(pathBin, sizeof(pathBin), "/slot%d.bin", slot);
+    snprintf(pathGif, sizeof(pathGif), "/slot%u.gif", slot);
+    snprintf(pathBin, sizeof(pathBin), "/slot%u.bin", slot);
 
     if (LittleFS.exists(pathGif)) {
+        if (s_frameBuffer) {
+            memset(s_frameBuffer, 0, 240 * 240 * sizeof(uint16_t));
+        }
         s_tft.fillScreen(TFT_BLACK);
         if (s_gif.open(pathGif, GIF_open, GIF_close, GIF_read, GIF_seek, GIF_draw)) {
-            s_is_gif_open = true;
+            s_is_gif_open   = true;
             s_next_frame_ms = millis();
             return;
         }
     } else if (LittleFS.exists(pathBin)) {
         File f = LittleFS.open(pathBin, "r");
-        if (f) {
-            s_tft.fillScreen(TFT_BLACK);
-            s_tft.startWrite();
-            s_tft.setAddrWindow(0, 0, 240, 240);
-            for (int y = 0; y < 240 && f.available() >= 480; y++) {
-                f.read((uint8_t*)s_lineBuffer, 480);
-                s_tft.pushColors(s_lineBuffer, 240, false);
+        if (f && !f.isDirectory()) {
+            if (s_frameBuffer && f.size() >= (240 * 240 * 2)) {
+                f.read((uint8_t*)s_frameBuffer, 240 * 240 * 2);
+                push_full_framebuffer();
+            } else {
+                s_tft.fillScreen(TFT_BLACK);
+                s_tft.startWrite();
+                s_tft.setAddrWindow(0, 0, 240, 240);
+                for (int y = 0; y < 240 && f.available() >= 480; y++) {
+                    f.read((uint8_t*)s_lineBuffer, 480);
+                    s_tft.pushColors(s_lineBuffer, 240, false);
+                }
+                s_tft.endWrite();
             }
-            s_tft.endWrite();
             f.close();
             return;
         }
+        if (f) f.close();
     }
 
     display_show_placeholder(slot);
@@ -245,30 +330,29 @@ void display_update_playback(void) {
     if (!s_is_gif_open) return;
 
     uint32_t now = millis();
-    if (now >= s_next_frame_ms) {
+    if ((int32_t)(now - s_next_frame_ms) >= 0) {
         int frame_delay_ms = 0;
         int res = s_gif.playFrame(false, &frame_delay_ms);
 
         if (res == 1) {
+            push_full_framebuffer();
+            s_gif_error_count = 0;
             s_next_frame_ms = now + (frame_delay_ms > 0 ? frame_delay_ms : 100);
         } else if (res == 0) {
+            push_full_framebuffer();
+            s_gif_error_count = 0;
             s_gif.reset();
             s_next_frame_ms = now + (frame_delay_ms > 0 ? frame_delay_ms : 100);
         } else {
-            static uint8_t s_error_count = 0;
-            s_error_count++;
-            if (s_error_count < 3) {
+            s_gif_error_count++;
+            if (s_gif_error_count < 5) {
                 s_gif.reset();
                 s_next_frame_ms = now + 100;
             } else {
-                s_error_count = 0;
+                s_gif_error_count = 0;
                 s_gif.close();
                 s_is_gif_open = false;
-
-                char badPath[16];
-                snprintf(badPath, sizeof(badPath), "/slot%d.gif", s_current_slot);
-                LittleFS.remove(badPath);
-                display_show_placeholder(s_current_slot);
+                show_slot_message(s_current_slot, "CORRUPT GIF", TFT_RED);
             }
         }
     }
@@ -282,10 +366,10 @@ static void render_qr_canvas(const char *payload, const char *title, const char 
     s_tft.fillScreen(TFT_BLACK);
 
     QRCode qrcode;
-    uint8_t qrcodeData[qrcode_getBufferSize(3)];
-    qrcode_initText(&qrcode, qrcodeData, 3, 0, payload);
+    uint8_t qrcodeData[qrcode_getBufferSize(4)];
+    qrcode_initText(&qrcode, qrcodeData, 4, 0, payload);
 
-    const int scale = 4;
+    const int scale  = 3;
     const int qrSize = qrcode.size * scale;
     const int startX = (240 - qrSize) / 2;
     const int startY = (240 - qrSize) / 2 - 2;
@@ -302,16 +386,16 @@ static void render_qr_canvas(const char *payload, const char *title, const char 
 
     s_tft.setTextDatum(TC_DATUM);
     s_tft.setTextColor(TFT_CYAN, TFT_BLACK);
-    s_tft.drawString(title, 120, 16, 2);
+    s_tft.drawString(title, 120, 18, 2);
 
     s_tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    s_tft.drawString(subtitle, 120, 186, 2);
+    s_tft.drawString(subtitle, 120, 184, 2);
 
     s_tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-    s_tft.drawString(hint, 120, 204, 1);
+    s_tft.drawString(hint, 120, 202, 1);
 
     s_tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-    s_tft.drawString("HOLD >2.5s : EXIT WIFI", 120, 216, 1);
+    s_tft.drawString("HOLD >2.5s : EXIT WIFI", 120, 215, 1);
 }
 
 void display_show_qr(QrViewMode mode) {
@@ -324,7 +408,8 @@ void display_show_qr(QrViewMode mode) {
     display_set_temp_backlight(BACKLIGHT_DUTY_PORTAL);
 
     if (mode == QR_MODE_WIFI) {
-        const char *wifiPayload = "WIFI:S:" AP_SSID ";T:WPA;P:" AP_PASS ";H:false;;";
+        static_assert(sizeof("WIFI:S:" AP_SSID ";T:WPA;P:" AP_PASS ";;") <= 78, "Wi-Fi QR payload exceeds v4 capacity");
+        const char *wifiPayload = "WIFI:S:" AP_SSID ";T:WPA;P:" AP_PASS ";;";
         render_qr_canvas(wifiPayload, "1. CONNECT WI-FI", AP_SSID, "CLICK: OPEN SITE QR");
     } else {
         const char *urlPayload = "http://" AP_IP_STR "/";
@@ -345,19 +430,22 @@ void display_show_system_info(void) {
     s_tft.setTextColor(TFT_CYAN, TFT_BLACK);
     s_tft.drawString("SYSTEM INFO", 120, 14, 2);
 
-    uint16_t mv = battery_get_mv();
+    uint16_t mv  = battery_get_mv();
     uint8_t  pct = battery_get_percentage();
+    bool     chg = battery_is_charging();
     char buf[32];
-    snprintf(buf, sizeof(buf), "%d%%", pct);
-    s_tft.setTextColor(TFT_GREEN, TFT_BLACK);
+
+    snprintf(buf, sizeof(buf), "   %u%%   ", pct);
+    s_tft.setTextColor(chg ? COL_CYBER_CYAN : TFT_GREEN, TFT_BLACK);
     s_tft.drawString(buf, 120, 36, 4);
 
-    snprintf(buf, sizeof(buf), "VOLTAGE: %d.%02dV", mv / 1000, (mv % 1000) / 10);
+    snprintf(buf, sizeof(buf), chg ? " %u.%02uV [CHG] " : "VOLTAGE: %u.%02uV",
+             mv / 1000, (mv % 1000) / 10);
     s_tft.setTextColor(TFT_WHITE, TFT_BLACK);
     s_tft.drawString(buf, 120, 68, 2);
 
-    uint8_t bright_pct = (s_current_brightness_duty * 100) / 255;
-    snprintf(buf, sizeof(buf), "BRIGHTNESS: %d%%", bright_pct);
+    uint8_t bright_pct = (uint8_t)((s_current_brightness_duty * 100 + 127) / 255);
+    snprintf(buf, sizeof(buf), "BRIGHTNESS: %u%%", bright_pct);
     s_tft.setTextColor(TFT_YELLOW, TFT_BLACK);
     s_tft.drawString(buf, 120, 88, 2);
 
@@ -373,10 +461,7 @@ void display_show_system_info(void) {
     s_tft.setTextColor(COL_LAIN_PINK, TFT_BLACK);
     s_tft.drawString("MADE BY YOUR BOYFRIEND", 120, 184, 1);
 
-    const int hx = 120, hy = 200;
-    s_tft.fillCircle(hx - 3, hy - 2, 3, COL_LAIN_PINK);
-    s_tft.fillCircle(hx + 3, hy - 2, 3, COL_LAIN_PINK);
-    s_tft.fillTriangle(hx - 6, hy - 1, hx + 6, hy - 1, hx, hy + 6, COL_LAIN_PINK);
+    draw_mini_heart(120, 200, 3, COL_LAIN_PINK);
 }
 
 void display_update_system_info(void) {
@@ -393,13 +478,9 @@ void display_update_system_info(void) {
 
     s_tft.fillRect(hx - 9, hy - 7, 18, 16, TFT_BLACK);
     if (expanded) {
-        s_tft.fillCircle(hx - 4, hy - 2, 4, 0xFE19);
-        s_tft.fillCircle(hx + 4, hy - 2, 4, 0xFE19);
-        s_tft.fillTriangle(hx - 8, hy - 1, hx + 8, hy - 1, hx, hy + 8, 0xFE19);
+        draw_mini_heart(hx, hy, 4, 0xFE19);
     } else {
-        s_tft.fillCircle(hx - 3, hy - 2, 3, COL_LAIN_PINK);
-        s_tft.fillCircle(hx + 3, hy - 2, 3, COL_LAIN_PINK);
-        s_tft.fillTriangle(hx - 6, hy - 1, hx + 6, hy - 1, hx, hy + 6, COL_LAIN_PINK);
+        draw_mini_heart(hx, hy, 3, COL_LAIN_PINK);
     }
 
     if (s_beat_phase == 0) {
@@ -408,12 +489,14 @@ void display_update_system_info(void) {
         bool     chg = battery_is_charging();
         char buf[32];
 
+        s_tft.fillRect(52, 66, 136, 18, TFT_BLACK);
         s_tft.setTextDatum(TC_DATUM);
+
         snprintf(buf, sizeof(buf), "   %u%%   ", pct);
         s_tft.setTextColor(chg ? COL_CYBER_CYAN : TFT_GREEN, TFT_BLACK);
         s_tft.drawString(buf, 120, 36, 4);
 
-        snprintf(buf, sizeof(buf), chg ? " %d.%02dV [CHG] " : " VOLTAGE: %d.%02dV ",
+        snprintf(buf, sizeof(buf), chg ? "%u.%02uV [CHG]" : "VOLTAGE: %u.%02uV",
                  mv / 1000, (mv % 1000) / 10);
         s_tft.setTextColor(TFT_WHITE, TFT_BLACK);
         s_tft.drawString(buf, 120, 68, 2);
@@ -429,6 +512,7 @@ static uint8_t  s_chg_cached_segs  = 255;
 static uint8_t  s_chg_cached_pct   = 255;
 static uint16_t s_chg_cached_mv    = 0;
 static bool     s_chg_cached_full  = false;
+static uint8_t  s_chg_last_hl_seg  = 255;
 static uint32_t s_chg_last_frame   = 0;
 
 static void draw_reactor_segment(uint8_t seg, uint16_t color) {
@@ -451,6 +535,7 @@ void display_enter_charging(void) {
     s_chg_cached_pct  = 255;
     s_chg_cached_mv   = 0;
     s_chg_cached_full = false;
+    s_chg_last_hl_seg = 255;
     s_chg_last_frame  = 0;
 
     s_tft.fillScreen(TFT_BLACK);
@@ -473,7 +558,7 @@ void display_enter_charging(void) {
 
 void display_update_charging(void) {
     uint32_t now = millis();
-    if (now - s_chg_last_frame < 28) return; // ~35 FPS
+    if (now - s_chg_last_frame < 33) return;
     s_chg_last_frame = now;
 
     uint16_t mv      = battery_get_mv();
@@ -483,7 +568,6 @@ void display_update_charging(void) {
     float phase    = (now % 2000) * (2.0f * PI / 2000.0f);
     uint8_t breath = (uint8_t)((sinf(phase) + 1.0f) * 127.5f);
 
-    // 1. Сегментированный трекер заряда (20 ячеек по 5%)
     uint8_t filled_segs = is_full ? 20 : (uint8_t)((pct + 4) / 5);
     if (filled_segs > 20) filled_segs = 20;
     if (pct == 0) filled_segs = 0;
@@ -495,20 +579,22 @@ void display_update_charging(void) {
             draw_reactor_segment(i, (i < filled_segs) ? base_seg_col : COL_HUD_DIM);
         }
         s_chg_cached_segs = filled_segs;
+        s_chg_last_hl_seg = 255;
     }
 
     if (is_full) {
         uint8_t highlight_seg = (now / 80) % 20;
-        uint8_t prev_hl_seg   = (highlight_seg + 19) % 20;
-        draw_reactor_segment(prev_hl_seg,   COL_MINT_MID);
+        if (s_chg_last_hl_seg < 20 && s_chg_last_hl_seg != highlight_seg) {
+            draw_reactor_segment(s_chg_last_hl_seg, COL_MINT_MID);
+        }
         draw_reactor_segment(highlight_seg, COL_MINT_GLOW);
+        s_chg_last_hl_seg = highlight_seg;
     } else if (filled_segs > 0) {
         uint8_t active_idx = filled_segs - 1;
         uint16_t pulse_col = blend_rgb565(COL_CYBER_CYAN, TFT_WHITE, breath);
         draw_reactor_segment(active_idx, pulse_col);
     }
 
-    // 2. Двухфазная фотонная орбита (R = 100..102)
     uint16_t step     = is_full ? 3 : 7;
     uint16_t prev_deg = s_chg_orbit_deg;
     s_chg_orbit_deg   = (s_chg_orbit_deg + step) % 360;
@@ -532,21 +618,18 @@ void display_update_charging(void) {
         s_tft.drawArc(120, 120, 102, 100, tail_end, head_end, c_head, TFT_BLACK, false);
     }
 
-    // 3. Дышащее кольцо ядра (R = 86..88)
     uint16_t core_col = is_full
         ? blend_rgb565(COL_MINT_MID, COL_MINT_GLOW, breath)
         : blend_rgb565(COL_DARK_CYAN, COL_LAIN_PINK, breath / 2);
     s_tft.drawArc(120, 120, 88, 86, 0,   180, core_col, TFT_BLACK, false);
     s_tft.drawArc(120, 120, 88, 86, 180, 360, core_col, TFT_BLACK, false);
 
-    // 4. Пульсирующая молния в верхнем секторе ядра
     uint16_t bolt_col = is_full
         ? blend_rgb565(COL_MINT_GLOW, TFT_WHITE, breath)
         : blend_rgb565(COL_CYBER_CYAN, TFT_WHITE, breath);
     s_tft.fillTriangle(124, 48, 113, 62, 121, 62, bolt_col);
     s_tft.fillTriangle(116, 74, 127, 60, 119, 60, bolt_col);
 
-    // 5. Крупные цифры процентов (автоматически используют Font 6 если включен -DLOAD_FONT6=1)
     if (pct != s_chg_cached_pct || is_full != s_chg_cached_full) {
         s_chg_cached_pct = pct;
         s_tft.fillRect(54, 80, 132, 46, TFT_BLACK);
@@ -582,11 +665,10 @@ void display_update_charging(void) {
         s_tft.drawString("%", start_x + num_w + 3, 98, 4);
     }
 
-    // 6. Напряжение и бегущий индикатор потока энергии
     if (abs((int32_t)mv - (int32_t)s_chg_cached_mv) >= 5 || is_full != s_chg_cached_full) {
         s_chg_cached_mv = mv;
         char v_buf[16];
-        snprintf(v_buf, sizeof(v_buf), " %d.%02d V ", mv / 1000, (mv % 1000) / 10);
+        snprintf(v_buf, sizeof(v_buf), " %u.%02u V ", mv / 1000, (mv % 1000) / 10);
 
         s_tft.setTextDatum(MC_DATUM);
         s_tft.setTextColor(0xCE79, TFT_BLACK);
@@ -600,12 +682,15 @@ void display_update_charging(void) {
         s_chg_cached_full = is_full;
         s_flow_step       = (s_flow_step + 1) % 4;
 
+        s_tft.fillRect(72, 156, 96, 20, TFT_BLACK);
         s_tft.setTextDatum(MC_DATUM);
+
         if (is_full) {
             s_tft.setTextColor(COL_LAIN_PINK, TFT_BLACK);
-            s_tft.drawString("  FULL ♥  ", 120, 166, 2);
+            s_tft.drawString("FULL", 112, 166, 2);
+            draw_mini_heart(138, 165, 2, COL_LAIN_PINK);
         } else {
-            const char* bars[4] = { " [ >   ] ", " [ >>  ] ", " [ >>> ] ", " [  >> ] " };
+            const char* bars[4] = { "[ >   ]", "[ >>  ]", "[ >>> ]", "[  >> ]" };
             s_tft.setTextColor(COL_CYBER_CYAN, TFT_BLACK);
             s_tft.drawString(bars[s_flow_step], 120, 166, 2);
         }
@@ -618,29 +703,36 @@ void display_update_charging(void) {
 
 void display_draw_hold_progress(uint32_t hold_ms) {
     static uint32_t s_last_draw_ms = 0;
+    static uint8_t  s_last_stage   = 0;
     uint32_t now = millis();
     if (now - s_last_draw_ms < 25) return;
     s_last_draw_ms = now;
 
-    if (hold_ms < BTN_SHORT_PRESS_MS) return;
+    if (hold_ms < BTN_SHORT_PRESS_MS) {
+        s_last_stage = 0;
+        return;
+    }
 
     uint16_t color;
-    uint16_t deg = 0;
+    uint16_t deg   = 0;
+    uint8_t  stage = 1;
 
     if (hold_ms < BTN_LONG_PRESS_MS) {
         float progress = (float)(hold_ms - BTN_SHORT_PRESS_MS) / (float)(BTN_LONG_PRESS_MS - BTN_SHORT_PRESS_MS);
         if (progress > 1.0f) progress = 1.0f;
-        deg = (uint16_t)(progress * 359);
+        deg   = (uint16_t)(progress * 359);
         color = TFT_CYAN;
+        stage = 1;
     } else {
         float progress = (float)(hold_ms - BTN_LONG_PRESS_MS) / (float)(BTN_DEEP_SLEEP_MS - BTN_LONG_PRESS_MS);
         if (progress > 1.0f) progress = 1.0f;
-        deg = (uint16_t)(progress * 359);
+        deg   = (uint16_t)(progress * 359);
         color = TFT_RED;
+        stage = (hold_ms >= (BTN_DEEP_SLEEP_MS - 1200)) ? 3 : 2;
     }
 
     uint16_t start_angle = 180;
-    uint16_t end_angle = (180 + deg) % 360;
+    uint16_t end_angle   = (180 + deg) % 360;
 
     if (deg > 0) {
         s_tft.drawArc(120, 120, 119, 117, start_angle, end_angle, color, TFT_BLACK, false);
@@ -650,6 +742,15 @@ void display_draw_hold_progress(uint32_t hold_ms) {
         s_tft.drawCircle(120, 120, 119, color);
         s_tft.drawCircle(120, 120, 118, color);
         s_tft.drawCircle(120, 120, 117, color);
+    }
+
+    if (stage >= 2 && stage != s_last_stage) {
+        s_last_stage = stage;
+        s_tft.fillRoundRect(68, 102, 104, 36, 8, 0x1082);
+        s_tft.drawRoundRect(68, 102, 104, 36, 8, (stage == 3) ? TFT_RED : TFT_CYAN);
+        s_tft.setTextDatum(MC_DATUM);
+        s_tft.setTextColor((stage == 3) ? TFT_RED : TFT_CYAN, 0x1082);
+        s_tft.drawString((stage == 3) ? "SLEEP..." : "RELEASE: WIFI", 120, 120, 2);
     }
 }
 
@@ -677,7 +778,7 @@ bool display_is_osd_active(void) {
 }
 
 void display_show_brightness_osd(uint8_t level) {
-    s_osd_active = true;
+    s_osd_active    = true;
     s_osd_expire_ms = millis() + 500;
 
     const int cx = 120;
@@ -711,7 +812,7 @@ void display_show_brightness_osd(uint8_t level) {
     }
 
     s_tft.drawLine(cx, cy - 13, cx, cy - 20, color_rays);
-    s_tft.drawLine(cx, cy + 13, cx, cy - 20 + 40, color_rays);
+    s_tft.drawLine(cx, cy + 13, cx, cy + 20, color_rays);
     s_tft.drawLine(cx - 13, cy, cx - 20, cy, color_rays);
     s_tft.drawLine(cx + 13, cy, cx + 20, cy, color_rays);
     s_tft.drawLine(cx + 9, cy - 9, cx + 14, cy - 14, color_rays);
@@ -727,12 +828,19 @@ void display_show_brightness_osd(uint8_t level) {
 void display_update_osd(void) {
     if (!s_osd_active) return;
 
-    if (millis() >= s_osd_expire_ms) {
+    if ((int32_t)(millis() - s_osd_expire_ms) >= 0) {
         s_osd_active = false;
-        // Очищаем зону OSD даже для GIF, чтобы не оставалось хвостов от плашки
-        s_tft.fillCircle(120, 120, 45, TFT_BLACK);
-        if (!s_is_gif_open) {
-            if (s_current_slot == 4) {
+        if (s_is_gif_open) {
+            if (s_frameBuffer) {
+                push_full_framebuffer();
+            } else {
+                s_tft.fillCircle(120, 120, 45, TFT_BLACK);
+                s_gif.reset();
+                s_next_frame_ms = millis();
+            }
+        } else {
+            s_tft.fillCircle(120, 120, 45, TFT_BLACK);
+            if (s_current_slot == SLOT_SYSINFO) {
                 display_show_system_info();
             } else {
                 display_open_slot(s_current_slot);
@@ -750,7 +858,6 @@ void display_show_sleep_animation(void) {
     s_tft.drawString("SLEEPING...", 120, 120, 2);
     delay(200);
 
-    // Гамма-плавное затухание подсветки
     for (int step = 20; step >= 0; step--) {
         uint8_t duty = (uint8_t)((step * step * s_current_brightness_duty) / 400);
         ledcWrite(BACKLIGHT_LEDC_CH, duty);

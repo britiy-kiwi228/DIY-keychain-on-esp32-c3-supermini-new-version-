@@ -41,4 +41,7 @@
 #define BTN_DEEP_SLEEP_MS     7000UL  // Extra-long press (> 7.0s) to enter Sleep
 
 // --- 7. STORAGE & SLOTS ---
+// --- 7. STORAGE & SLOTS ---
+#define MEDIA_SLOTS       3   // Слоты 1..3 для GIF / BIN
+#define SLOT_SYSINFO      4   // Слот 4 — экран System Info
 #define TOTAL_SLOTS       4
