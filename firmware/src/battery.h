@@ -14,6 +14,7 @@ uint16_t battery_get_mv(void);
 uint8_t  battery_get_percentage(void);
 bool     battery_is_charging(void);
 bool     battery_is_full(void);
+bool     battery_is_critical_low(void);
 
 #ifdef __cplusplus
 }

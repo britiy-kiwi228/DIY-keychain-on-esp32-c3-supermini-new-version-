@@ -11,7 +11,7 @@ void display_set_backlight(uint8_t duty);
 void display_set_temp_backlight(uint8_t duty);
 void display_sleep(void);
 void display_wake(void);
-
+void display_show_low_battery_sleep(void);
 // Playback routines
 void display_open_slot(uint8_t slot);
 void display_update_playback(void);

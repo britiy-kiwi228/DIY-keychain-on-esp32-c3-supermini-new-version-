@@ -866,6 +866,36 @@ void display_show_sleep_animation(void) {
 
     display_sleep();
 }
+void display_show_low_battery_sleep(void) {
+    s_tft.fillScreen(TFT_BLACK);
+    s_tft.drawCircle(120, 120, 115, TFT_RED);
+    s_tft.drawCircle(120, 120, 113, COL_DEEP_PINK);
+
+    // Иконка разряженной батареи по центру сверху
+    s_tft.drawRoundRect(92, 62, 52, 26, 4, TFT_RED);
+    s_tft.fillRect(144, 69, 4, 12, TFT_RED);
+    s_tft.fillRect(96, 66, 7, 18, TFT_RED);
+
+    s_tft.setTextDatum(MC_DATUM);
+    s_tft.setTextColor(TFT_RED, TFT_BLACK);
+    s_tft.drawString("LOW BATTERY", 120, 114, 4);
+
+    uint16_t mv = battery_get_mv();
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%u.%02uV - CHARGE ME", mv / 1000, (mv % 1000) / 10);
+    s_tft.setTextColor(TFT_WHITE, TFT_BLACK);
+    s_tft.drawString(buf, 120, 146, 2);
+
+    delay(1600);
+
+    for (int step = 20; step >= 0; step--) {
+        uint8_t duty = (uint8_t)((step * step * s_current_brightness_duty) / 400);
+        ledcWrite(BACKLIGHT_LEDC_CH, duty);
+        delay(8);
+    }
+
+    display_sleep();
+}
 
 void display_transition_in(void) {
     s_tft.fillScreen(TFT_BLACK);

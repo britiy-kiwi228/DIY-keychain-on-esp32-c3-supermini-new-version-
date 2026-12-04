@@ -12,6 +12,7 @@ static uint16_t s_discharge_min_mv  = 3800;
 static uint8_t  s_display_percent   = 50;
 static bool     s_is_charging       = false;
 static bool     s_is_full           = false;
+static bool     s_critical_low      = false;
 
 static uint32_t s_last_sof_frame    = 0;
 static uint32_t s_last_poll_ms      = 0;
@@ -22,12 +23,13 @@ static uint32_t s_last_cpu_mhz      = 80;
 static uint8_t  s_pc_ticks          = 0;
 static bool     s_prev_pc_conn      = false;
 
-// Счётчики подтверждения (защита от одиночных выбросов АЦП)
+// Счётчики подтверждения
 static uint8_t  s_plug_step_cnt     = 0;
 static uint8_t  s_plug_rise_cnt     = 0;
 static uint8_t  s_unplug_step_cnt   = 0;
 static uint8_t  s_unplug_peak_cnt   = 0;
 static uint8_t  s_full_hold_ticks   = 0;
+static uint16_t s_low_bat_ticks     = 0;
 
 static inline uint16_t q10_to_mv(int32_t q10) {
     if (q10 <= 0) return 0;
@@ -35,7 +37,7 @@ static inline uint16_t q10_to_mv(int32_t q10) {
 }
 
 // Усечённое среднее по 32 замерам (отбрасываем 8 мин. и 8 макс. выбросов)
-// Напряжение АКБ = напряжение на GPIO 0 * 2 (без оффсета -250 мВ)
+// Напряжение АКБ = напряжение на GPIO 0 * 2
 static uint16_t read_hardware_bat_mv(void) {
     constexpr int N = 32;
     uint16_t samples[N];
@@ -72,7 +74,6 @@ static uint8_t raw_mv_to_percent(uint16_t mv, bool charging) {
 
     int32_t eff_mv = mv;
     if (charging) {
-        // Компенсация падения на внутреннем сопротивлении при токе заряда TP4056
         int32_t rise = 70;
         if (eff_mv > 4050) {
             rise = ((4180 - eff_mv) * 70) / 130;
@@ -114,6 +115,8 @@ static void reset_confirm_counters(void) {
 static void enter_charging_state(uint16_t mv) {
     s_is_charging      = true;
     s_is_full          = false;
+    s_critical_low     = false;
+    s_low_bat_ticks    = 0;
     s_full_hold_ticks  = 0;
     s_slow_q10         = s_fast_q10;
     s_charge_peak_mv   = mv;
@@ -147,8 +150,6 @@ void battery_resync(void) {
     s_pc_ticks     = pc_now ? 3 : 0;
     s_prev_pc_conn = pc_now;
 
-    // Если стартанули от ПК или прямо на потолке TP4056 (>= 4.21В) — сразу считаем зарядкой.
-    // Если стартанули от розетки на средней батарее — поймается автоматически по росту +25 мВ.
     s_is_charging      = pc_now || (v >= 4210);
     s_charge_peak_mv   = v;
     s_discharge_min_mv = v;
@@ -156,6 +157,8 @@ void battery_resync(void) {
     s_full_hold_ticks  = s_is_full ? 4 : 0;
     s_display_percent  = s_is_full ? 100 : raw_mv_to_percent(v, s_is_charging);
 
+    s_low_bat_ticks    = 0;
+    s_critical_low     = false;
     reset_confirm_counters();
 
     uint32_t now = millis();
@@ -177,13 +180,11 @@ void battery_update(void) {
     if (dt < 80) return;
     s_last_poll_ms = now;
 
-    // Авто-ресинхронизация после выхода из Light Sleep (если не вызывали battery_resync вручную)
     if (dt > 2000) {
         battery_resync();
         return;
     }
 
-    // Авто-маскирование скачков напряжения при старте/остановке Wi-Fi (80 <-> 160 МГц)
     uint32_t cpu_mhz = getCpuFrequencyMhz();
     if (cpu_mhz != s_last_cpu_mhz) {
         s_last_cpu_mhz = cpu_mhz;
@@ -201,7 +202,7 @@ void battery_update(void) {
     uint32_t sof_now = READ_PERI_REG(USB_SERIAL_JTAG_FRAM_NUM_REG) & 0x7FF;
     if (sof_now != s_last_sof_frame) {
         s_last_sof_frame = sof_now;
-        s_pc_ticks = 3; // 3 * 80 мс = 240 мс на детекцию отключения
+        s_pc_ticks = 3;
     } else if (s_pc_ticks > 0) {
         s_pc_ticks--;
     }
@@ -209,15 +210,14 @@ void battery_update(void) {
     bool pc_unplugged_edge = (s_prev_pc_conn && !pc_connected);
     s_prev_pc_conn         = pc_connected;
 
-    // Цифровые события USB-хоста обрабатываем безусловно (не зависят от просадок нагрузки)
     if (pc_connected && !s_is_charging) {
         enter_charging_state(fast_mv);
     } else if (pc_unplugged_edge && s_is_charging) {
         exit_charging_state(fast_mv);
-        battery_notify_load_change(1500); // Пауза от ложного срабатывания на отскоке
+        battery_notify_load_change(1500);
     }
 
-    // 2. Аналоговый детектор для сетевых ЗУ и повербанков (без USB-данных)
+    // 2. Аналоговый детектор для сетевых ЗУ и повербанков
     bool blanked = ((int32_t)(s_blank_until_ms - now) > 0);
 
     if (blanked) {
@@ -234,7 +234,6 @@ void battery_update(void) {
                 s_discharge_min_mv = fast_mv;
             }
 
-            // Выше 4.05В ток TP4056 снижается, поэтому порог скачка чуть мягче
             int32_t plug_thresh   = (slow_mv >= 4050) ? 15 : 24;
             int32_t rise_from_min = (int32_t)fast_mv - (int32_t)s_discharge_min_mv;
 
@@ -247,11 +246,9 @@ void battery_update(void) {
             if (s_plug_step_cnt >= 2 || s_plug_rise_cnt >= 5) {
                 enter_charging_state(fast_mv);
             } else if (s_plug_step_cnt == 0) {
-                // Медленная база (тау ~10с), замораживается на время подтверждения скачка
                 s_slow_q10 += (s_fast_q10 - s_slow_q10) >> 7;
             }
         } else if (!pc_connected) {
-            // Зарядка от розетки / повербанка
             if (fast_mv > s_charge_peak_mv) {
                 s_charge_peak_mv = fast_mv;
             }
@@ -264,14 +261,13 @@ void battery_update(void) {
             if (drop_from_peak >= 18) s_unplug_peak_cnt++;
             else                      s_unplug_peak_cnt = 0;
 
-            if (s_unplug_step_cnt >= 2 || s_unplug_peak_cnt >= 3 || fast_mv < 3350) {
+            if (s_unplug_step_cnt >= 2 || s_unplug_peak_cnt >= 3 || fast_mv < 3220) {
                 exit_charging_state(fast_mv);
                 battery_notify_load_change(1500);
             } else if (s_unplug_step_cnt == 0 && s_unplug_peak_cnt == 0) {
                 s_slow_q10 += (s_fast_q10 - s_slow_q10) >> 7;
             }
         } else {
-            // Подключено к ПК — база просто плавно следует за напряжением
             if (fast_mv > s_charge_peak_mv) {
                 s_charge_peak_mv = fast_mv;
             }
@@ -279,7 +275,33 @@ void battery_update(void) {
         }
     }
 
-    // 3. Плавный монотонный расчёт процентов (раз в 1.5с)
+    // 3. Защита от глубокого разряда (без ложных срабатываний от просадок)
+    if (s_is_charging || pc_connected) {
+        s_low_bat_ticks = 0;
+        s_critical_low  = false;
+    } else if (!blanked) {
+        uint16_t slow_mv = q10_to_mv(s_slow_q10);
+        constexpr uint16_t target_ticks = (uint16_t)(BAT_LOW_CONFIRM_MS / 80);
+
+        if (fast_mv <= BAT_LOW_EMERGENCY_MV) {
+            // Аварийный порог (защита от brownout) — подтверждается за ~2 сек
+            s_low_bat_ticks += 4;
+        } else if (fast_mv <= BAT_LOW_CUTOFF_MV && slow_mv <= (BAT_LOW_CUTOFF_MV + 20)) {
+            // Устойчивый разряд — требуем 8 секунд подряд ниже порога
+            s_low_bat_ticks++;
+        } else if (fast_mv > (BAT_LOW_CUTOFF_MV + 15)) {
+            // Напряжение отскочило вверх (была просто кратковременная просадка) — сброс!
+            s_low_bat_ticks = 0;
+            s_critical_low  = false;
+        }
+
+        if (s_low_bat_ticks >= target_ticks) {
+            s_low_bat_ticks = target_ticks;
+            s_critical_low  = true;
+        }
+    }
+
+    // 4. Плавный монотонный расчёт процентов (раз в 1.5с)
     if (now - s_last_pct_tick >= 1500) {
         s_last_pct_tick = now;
 
@@ -318,6 +340,10 @@ bool battery_is_charging(void) {
 
 bool battery_is_full(void) {
     return s_is_full;
+}
+
+bool battery_is_critical_low(void) {
+    return s_critical_low;
 }
 
 } // extern "C"

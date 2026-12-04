@@ -45,3 +45,8 @@
 #define MEDIA_SLOTS       3   // Слоты 1..3 для GIF / BIN
 #define SLOT_SYSINFO      4   // Слот 4 — экран System Info
 #define TOTAL_SLOTS       4
+// --- 8. BATTERY PROTECTION (LOW-BATTERY AUTO-SLEEP) ---
+#define BAT_LOW_CUTOFF_MV         3260    // Порог автосна под нагрузкой (3.26 В = 0%)
+#define BAT_LOW_EMERGENCY_MV      3150    // Аварийный порог (даже в Wi-Fi портале, защита от brownout)
+#define BAT_LOW_WAKE_HYST_MV      3340    // Гистерезис пробуждения после автосна по разряду (3.34 В)
+#define BAT_LOW_CONFIRM_MS        8000UL  // Непрерывное время ниже порога (8 сек)

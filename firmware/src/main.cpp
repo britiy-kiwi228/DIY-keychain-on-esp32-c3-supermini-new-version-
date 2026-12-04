@@ -53,12 +53,22 @@ static void save_settings_if_changed(void) {
 // POWER ACTIONS & SLEEP
 // ============================================================================
 
-static void enter_sleep_mode(void) {
-    Serial.println(F("[SYSTEM] Saving state and entering Sleep..."));
+static bool s_slept_due_to_low_bat = false;
+
+static void enter_sleep_mode(bool due_to_low_battery) {
+    Serial.println(due_to_low_battery
+        ? F("[POWER] Critical low battery! Entering protective Sleep...")
+        : F("[SYSTEM] Saving state and entering Sleep..."));
+
+    s_slept_due_to_low_bat = due_to_low_battery;
     save_settings_if_changed();
     s_prefs.end();
 
-    display_show_sleep_animation();
+    if (due_to_low_battery) {
+        display_show_low_battery_sleep();
+    } else {
+        display_show_sleep_animation();
+    }
     web_portal_stop();
 
     while (digitalRead(PIN_BUTTON) == LOW) {
@@ -86,6 +96,15 @@ static void enter_sleep_mode(void) {
     s_prefs.begin("keychain", false);
     battery_resync();
     display_wake();
+
+    // Если уснули по разряду, кабель не подключили и АКБ всё ещё ниже порога гистерезиса —
+    // показываем предупреждение и сразу возвращаемся в сон без риска краша
+    if (s_slept_due_to_low_bat && !battery_is_charging() && battery_get_mv() < BAT_LOW_WAKE_HYST_MV) {
+        enter_sleep_mode(true);
+        return;
+    }
+
+    s_slept_due_to_low_bat = false;
     display_transition_in();
     set_state_playback();
 #endif
@@ -170,7 +189,7 @@ static void button_update(void) {
         if (duration >= BTN_DEEP_SLEEP_MS && !s_btn_ignore_rel) {
             s_btn_ignore_rel = true;
             s_pending_clicks = 0;
-            enter_sleep_mode();
+            enter_sleep_mode(false);
         }
     }
     else if (!raw_pressed && s_btn_is_pressed) {
@@ -300,6 +319,13 @@ void loop() {
             }
         } else if (s_state == STATE_PLAYBACK && !s_charging_dismissed) {
             set_state_charging();
+        }
+    }
+    // --- 1.5. LOW-BATTERY PROTECTIVE AUTO-SLEEP ---
+    if (!battery_is_charging() && battery_is_critical_low()) {
+        if (s_state != STATE_PORTAL || battery_get_mv() <= BAT_LOW_EMERGENCY_MV) {
+            enter_sleep_mode(true);
+            return;
         }
     }
 
