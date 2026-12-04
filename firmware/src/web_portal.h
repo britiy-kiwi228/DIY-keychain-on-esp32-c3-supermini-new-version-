@@ -12,3 +12,4 @@ void web_portal_start(uint8_t *p_active_slot);
 void web_portal_stop(void);
 void web_portal_update(void);
 bool web_portal_has_clients(void);
+bool web_portal_should_exit(void);

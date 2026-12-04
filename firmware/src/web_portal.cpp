@@ -13,6 +13,8 @@ static uint8_t*  s_p_active_slot     = nullptr;
 static bool      s_routes_registered = false;
 static bool      s_portal_active     = false;
 
+static bool     s_exit_requested  = false;
+static uint32_t s_exit_request_ms = 0;
 static bool        s_upload_ok       = false;
 static uint8_t     s_upload_slot     = 1;
 static bool        s_upload_is_bin   = false;
@@ -390,6 +392,11 @@ void web_portal_start(uint8_t *p_active_slot) {
         s_server.on("/api/status", HTTP_GET, handle_api_status);
         s_server.on("/api/select", HTTP_POST, handle_api_select);
         s_server.on("/api/delete", HTTP_POST, handle_api_delete);
+        s_server.on("/api/exit", HTTP_POST, []() {
+        send_cors_json(200, "{\"status\":\"ok\"}");
+        s_exit_requested  = true;
+        s_exit_request_ms = millis();
+        });
 
         s_server.on("/api/upload", HTTP_POST, []() {
             if (s_upload_ok) {
@@ -433,6 +440,13 @@ void web_portal_stop(void) {
 void web_portal_update(void) {
     if (!s_portal_active) return;
     s_server.handleClient();
+}
+bool web_portal_should_exit(void) {
+    if (s_exit_requested && (millis() - s_exit_request_ms >= 150)) {
+        s_exit_requested = false;
+        return true;
+    }
+    return false;
 }
 
 bool web_portal_has_clients(void) {

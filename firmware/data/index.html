@@ -1007,6 +1007,10 @@
         <span class="btn-text">ЗАПИСАТЬ В БРЕЛОК</span>
       </button>
 
+      <button class="btn-transmit" id="btnExitWifi" style="height: 34px; font-size: 11px; background: var(--chip-bg); color: var(--accent-crimson); border-color: var(--accent-crimson); box-shadow: none;">
+        <span class="btn-text">ВЫЙТИ ИЗ WI-FI И ЗАПУСТИТЬ ЭКРАН</span>
+      </button>
+
       <div class="buffer-row">
         <span>FLASH BUFFER: <span class="buffer-fill" id="bufferPercent">0%</span></span>
         <span id="bufferBytes">0 / 115.2 KB</span>
@@ -1694,7 +1698,19 @@
 
         renderDisplay();
       }
-
+      document.getElementById('btnExitWifi').addEventListener('click', async () => {
+        if (state.isTransmitting) return;
+        const btn = document.getElementById('btnExitWifi');
+        btn.disabled = true;
+        logToTerminal('ОТПРАВКА КОМАНДЫ ВЫХОДА ИЗ WI-FI...', 'crimson');
+        try {
+          await fetch('/api/exit', { method: 'POST' });
+        } catch (e) {
+          // Обрыв связи при выключении точки доступа — штатное поведение
+        }
+        logToTerminal('ПОРТАЛ ЗАКРЫТ. ЭКРАН ЗАПУЩЕН.', 'success');
+        btn.querySelector('.btn-text').textContent = 'ПОРТАЛ ЗАКРЫТ';
+      });
       // Старт системы
       window.addEventListener('DOMContentLoaded', () => {
         logToTerminal('WIRED_KEYCHAIN OS СИСТЕМА ГОТОВА', 'crimson');

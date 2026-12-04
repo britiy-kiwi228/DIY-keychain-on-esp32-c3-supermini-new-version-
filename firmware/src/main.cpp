@@ -360,6 +360,14 @@ void loop() {
             } else {
                 s_portal_start_ms = now;
             }
+            if (web_portal_should_exit()) {
+                Serial.println(F("[PORTAL] Exit requested from web UI"));
+                web_portal_stop();
+                display_transition_out();
+                display_transition_in();
+                set_state_playback();
+                return;
+            }
             break;
         }
 
