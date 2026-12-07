@@ -1,8 +1,4 @@
-node_modules/
-build/
-dist/
-coverage/
+.pio/
+.vscode/
 .DS_Store
-*.log
-.env*
-!.env.example
+Thumbs.db
