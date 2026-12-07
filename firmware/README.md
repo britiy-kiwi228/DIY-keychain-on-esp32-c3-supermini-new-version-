@@ -1,71 +1,57 @@
-# WIRED KEYCHAIN // ESP32-C3 SUPERMINI FIRMWARE
+# Firmware // ESP32-C3 Digital Keychain (PlatformIO)
 
-Прошивка для DIY цифрового брелока на базе **ESP32-C3 SuperMini** и 1.3"/1.28" IPS дисплея ST7789 (240×240).
-
----
-
-## 1. Аппаратная распиновка (Fixed Pinout)
-
-| Функция | Пин ESP32-C3 | Примечание |
-|---|---|---|
-| **TFT_SCLK** | `GPIO 4` | SPI Clock |
-| **TFT_MOSI** | `GPIO 6` | SPI Data / SDA |
-| **TFT_CS** | `GPIO 7` | Chip Select |
-| **TFT_DC** | `GPIO 5` | Data / Command |
-| **TFT_RST** | `GPIO 3` | Hardware Reset |
-| **TFT_BLK** | `GPIO 2` | Подсветка экрана (LEDC PWM) |
-| **PIN_BUTTON** | `GPIO 10` | Тактовая кнопка на GND (`INPUT_PULLUP`) |
-| **PIN_BAT_ADC** | `GPIO 0` | Делитель напряжения батареи: 100k / 100k |
-| **PIN_VBUS_SENSE** | `GPIO 1` | Делитель напряжения USB 5V: 100k / 100k |
+Прошивка на базе **Arduino framework** для **ESP32-C3 SuperMini** с дисплеем **GC9A01 (240×240)** и встроенным веб-сервером на **LittleFS**.
 
 ---
 
-## 2. Логика работы устройства (Finite State Machine)
+## Сборка и прошивка (PlatformIO)
 
-1. **Режим воспроизведения (`STATE_PLAYBACK`)**:
-   - Частота процессора: **80 МГц** (экономия батареи).
-   - Wi-Fi модуль полностью обесточен (`WiFi.mode(WIFI_OFF)`).
-   - Подсветка дисплея: 40% (ШИМ 5 кГц).
-   - GIF декодируется **построчно** прямо из LittleFS в окно дисплея ST7789 (расход RAM всего ~480 байт!).
-   - **Короткий клик кнопки (< 0.5 с)**: переключение слота анимации (Слот 1 → 2 → 3 → 1).
-   - **Удержание кнопки (2.5 – 5.0 с)**: переход в режим Captive Portal.
-   - **Длинное удержание (> 5.0 с)**: переход в режим глубокого сна (`Deep Sleep`). Пробуждение по нажатию на кнопку (GPIO 10).
+1. Откройте папку `firmware/` в **VS Code** с установленным расширением **PlatformIO IDE**.
+2. Подключите плату ESP32-C3 по USB-C.
+3. Выполните **два обязательных шага** во вкладке PlatformIO:
+   * **Project Tasks → Build & Upload** — компиляция и прошивка основного кода (`src/`).
+   * **Project Tasks → Platform → Upload Filesystem Image** — загрузка веб-интерфейса и JS-библиотек (`data/`) в раздел LittleFS.
 
-2. **Режим портала (`STATE_PORTAL`)**:
-   - Частота процессора: **160 МГц**.
-   - Точка доступа: `WIRED_KEYCHAIN` (пароль: `love_keychain`).
-   - DNS Captive Portal: все запросы перенаправляются на `192.168.4.1`.
-   - **Два QR-кода на круглом экране**:
-     - **QR #1**: Мгновенное подключение к Wi-Fi для смартфона.
-     - **QR #2**: Прямая ссылка на веб-интерфейс `http://192.168.4.1`.
-     - Короткий клик кнопки переключает между QR #1 и QR #2.
-   - Удержание кнопки (2.5 с): выключение Wi-Fi и возврат к воспроизведению.
-   - Авто-таймаут: если за 5 минут никто не подключился, брелок сам возвращается в режим воспроизведения.
-
-3. **Режим зарядки (`STATE_CHARGING_SLEEP`)**:
-   - При подключении кабеля USB Type-C экран отправляется в сон (`SLPIN`), подсветка отключается.
-   - Защищает аккумулятор от паразитной нагрузки во время зарядки TP4056.
+> ⚠️ Без выполнения **Upload Filesystem Image** точка доступа запустится, но при открытии `192.168.4.1` вместо интерфейса отобразится заглушка `ESP32 ALIVE BUT NO HTML FILE`.
 
 ---
 
-## 3. Сборка и прошивка через PlatformIO (VS Code)
+## Параметры сборки и память (`platformio.ini`)
 
-1. Откройте папку `/firmware` в **VS Code** с установленным расширением **PlatformIO IDE**.
-2. Подключите ESP32-C3 SuperMini через USB-кабель.
-3. Нажмите кнопку **PlatformIO: Upload** (стрелочка внизу).
-4. Загрузка веб-интерфейса в файловую систему LittleFS:
-   - Положите файл `index.html` в папку `firmware/data/index.html`.
-   - Выполните задачу: `PlatformIO -> Project Tasks -> Upload Filesystem Image`.
+* **Платформа:** `espressif32@6.5.0` (`esp32-c3-devkitm-1`)
+* **Частота CPU / Flash:** `160 MHz` / `80 MHz DIO`
+* **Шина дисплея:** `SPI @ 80 MHz` (`TFT_eSPI`, конфигурация передаётся через `build_flags`)
+* **Таблица разделов (`default_littlefs.csv`):** 4 МБ Flash распределены между прошивкой (~1.3 МБ) и разделом данных **LittleFS (~2.75 МБ)**, что позволяет хранить тяжёлые GIF-файлы до ~2 МБ.
 
 ---
 
-## 4. Сборка через Arduino IDE
+## Архитектура проекта
 
-1. Установите библиотеки через Library Manager:
-   - `TFT_eSPI` by Bodmer
-   - `AnimatedGIF` by Larry Bank
-   - `QRCode` by Richard Moore
-2. В файле `TFT_eSPI/User_Setup.h` настройте драйвер ST7789 240x240 и пины (4, 6, 7, 5, 3, 2).
-3. Плата: **ESP32C3 Dev Module**.
-4. Схема разделов: **Huge APP (3MB No OTA / 1MB SPIFFS/LittleFS)** или **Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)**.
-5. Нажмите **Загрузить**.
+```text
+firmware/
+├── data/                        # Образ файловой системы LittleFS
+│   ├── index.html               # Оффлайн веб-интерфейс (конвертер GIF + управление слотами)
+│   ├── omggif.min.js            # Декодер кадров GIF в браузере
+│   └── gifshot.min.js           # Энкодер GIF89a 240x240 в браузере
+├── src/
+│   ├── config.h                 # Пины, тайминги кнопки, пороги АКБ и настройки Wi-Fi AP
+│   ├── main.cpp                 # Конечный автомат (FSM), обработчик кнопки, NVS и режимы сна
+│   ├── display_player.cpp/.h    # Драйвер GC9A01, полнокадровый буфер RAM (112.5 KB), QR и HUD
+│   ├── battery.cpp/.h           # Фильтр АЦП (Q10), детектор USB SOF, защита от переразряда
+│   └── web_portal.cpp/.h        # SoftAP, Captive Portal, потоковая загрузка файлов в LittleFS
+├── default_littlefs.csv         # Кастомная таблица разделов под увеличенный LittleFS
+└── platformio.ini               # Конфигурация среды и флаги TFT_eSPI
+```
+
+---
+
+## HTTP API веб-портала (`192.168.4.1`)
+
+| Метод | Эндпоинт | Описание |
+| :--- | :--- | :--- |
+| `GET` | `/` | Отдача `index.html` (или `index.html.gz`) из LittleFS |
+| `GET` | `/api/status` | JSON со статусом: `vbat_mv`, `percent`, `slot`, `free_bytes`, `total_bytes`, `charging` |
+| `POST` | `/api/select?slot=1..4` | Переключение активного слота на дисплее |
+| `POST` | `/api/upload?slot=1..3` | Потоковая загрузка `.gif` или `.bin` (115 200 байт RGB565) с атомарной заменой |
+| `POST` | `/api/delete?slot=1..3` | Очистка файлов выбранного слота |
+| `POST` | `/api/exit` | Выключение Wi-Fi портала и возврат к воспроизведению анимации |
